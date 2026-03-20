@@ -1,0 +1,233 @@
+@page "/"
+@rendermode InteractiveServer
+@implements IAsyncDisposable
+
+@using DashSystem.Dashboard.Models
+@inject DashSystem.Dashboard.Services.AgentMetricsClient MetricsClient
+@inject IJSRuntime JS
+
+<PageTitle>Infraestrutura</PageTitle>
+
+<h1>Infraestrutura</h1>
+
+@if (_metrics is null && _loadError is not null)
+{
+    <div class="alert alert-danger" role="alert">
+        @_loadError
+    </div>
+}
+
+@if (_metrics is not null)
+{
+    <div class="mb-3">
+        <div><strong>Hostname:</strong> @_metrics.Hostname</div>
+        <div><strong>Uptime:</strong> @FormatUptime(_metrics.Uptime)</div>
+        <div><strong>Última coleta (UTC):</strong> @_metrics.CollectedAtUtc.ToString("O")</div>
+    </div>
+}
+
+<div class="row g-3">
+    <div class="col-12 col-lg-6">
+        <div class="card">
+            <div class="card-body">
+                <h5 class="card-title">Uso de CPU (%)</h5>
+                <canvas id="cpuChart"></canvas>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-12 col-lg-6">
+        <div class="card">
+            <div class="card-body">
+                <h5 class="card-title">Uso de Memória (%)</h5>
+                <canvas id="memChart"></canvas>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-12 col-lg-6">
+        <div class="card">
+            <div class="card-body">
+                <h5 class="card-title">Tráfego de Rede (KB/s)</h5>
+                <canvas id="netChart"></canvas>
+            </div>
+        </div>
+    </div>
+</div>
+
+@code {
+    private readonly List<string> _labels = new();
+    private readonly List<double> _cpuSeries = new();
+    private readonly List<double> _memSeries = new();
+    private readonly List<double> _netSentKbSeries = new();
+    private readonly List<double> _netRecvKbSeries = new();
+
+    private CancellationTokenSource? _cts;
+    private MachineMetrics? _metrics;
+    private string? _loadError;
+
+    private long? _prevSent;
+    private long? _prevRecv;
+    private DateTimeOffset? _prevSampleAt;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender)
+        {
+            return;
+        }
+
+        await JS.InvokeVoidAsync(
+            "dashCharts.createLineChart",
+            "cpuChart",
+            new[] { new { label = "CPU", borderColor = "#0d6efd", backgroundColor = "transparent" } },
+            100
+        );
+
+        await JS.InvokeVoidAsync(
+            "dashCharts.createLineChart",
+            "memChart",
+            new[] { new { label = "Memória", borderColor = "#198754", backgroundColor = "transparent" } },
+            100
+        );
+
+        await JS.InvokeVoidAsync(
+            "dashCharts.createLineChart",
+            "netChart",
+            new[]
+            {
+                new { label = "Enviado", borderColor = "#6f42c1", backgroundColor = "transparent" },
+                new { label = "Recebido", borderColor = "#dc3545", backgroundColor = "transparent" }
+            },
+            null
+        );
+
+        _cts = new CancellationTokenSource();
+        _ = RunAutoRefreshAsync(_cts.Token);
+    }
+
+    private async Task RunAutoRefreshAsync(CancellationToken cancellationToken)
+    {
+        await FetchAndUpdateAsync(cancellationToken);
+
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(60));
+        while (await timer.WaitForNextTickAsync(cancellationToken))
+        {
+            await FetchAndUpdateAsync(cancellationToken);
+        }
+    }
+
+    private async Task FetchAndUpdateAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            _loadError = null;
+            var metrics = await MetricsClient.GetMetricsAsync(cancellationToken);
+            _metrics = metrics;
+
+            var now = DateTimeOffset.UtcNow;
+            var label = DateTimeOffset.Now.ToString("HH:mm:ss");
+
+            var (sentKbPerSec, recvKbPerSec) = GetNetworkRatesKbPerSec(metrics, now);
+            AppendTick(
+                label,
+                metrics.Cpu.UsagePercent,
+                metrics.Memory.UsedPercent,
+                sentKbPerSec,
+                recvKbPerSec
+            );
+
+            await JS.InvokeVoidAsync("dashCharts.setData", "cpuChart", _labels, new[] { _cpuSeries });
+            await JS.InvokeVoidAsync("dashCharts.setData", "memChart", _labels, new[] { _memSeries });
+            await JS.InvokeVoidAsync("dashCharts.setData", "netChart", _labels, new[] { _netSentKbSeries, _netRecvKbSeries });
+
+            await InvokeAsync(StateHasChanged);
+        }
+        catch (Exception ex)
+        {
+            _loadError = ex.Message;
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private (double sentKbPerSec, double recvKbPerSec) GetNetworkRatesKbPerSec(MachineMetrics metrics, DateTimeOffset nowUtc)
+    {
+        if (_prevSent is null || _prevRecv is null || _prevSampleAt is null)
+        {
+            _prevSent = metrics.Network.BytesSent;
+            _prevRecv = metrics.Network.BytesReceived;
+            _prevSampleAt = nowUtc;
+            return (0, 0);
+        }
+
+        var elapsed = nowUtc - _prevSampleAt.Value;
+        if (elapsed <= TimeSpan.Zero)
+        {
+            return (0, 0);
+        }
+
+        var sentDelta = metrics.Network.BytesSent - _prevSent.Value;
+        var recvDelta = metrics.Network.BytesReceived - _prevRecv.Value;
+
+        _prevSent = metrics.Network.BytesSent;
+        _prevRecv = metrics.Network.BytesReceived;
+        _prevSampleAt = nowUtc;
+
+        var sentPerSec = sentDelta / elapsed.TotalSeconds;
+        var recvPerSec = recvDelta / elapsed.TotalSeconds;
+
+        return (Math.Max(0, sentPerSec / 1024), Math.Max(0, recvPerSec / 1024));
+    }
+
+    private void AppendTick(string label, double cpu, double mem, double netSentKbPerSec, double netRecvKbPerSec)
+    {
+        const int maxPoints = 60;
+
+        _labels.Add(label);
+        _cpuSeries.Add(cpu);
+        _memSeries.Add(mem);
+        _netSentKbSeries.Add(netSentKbPerSec);
+        _netRecvKbSeries.Add(netRecvKbPerSec);
+
+        if (_labels.Count > maxPoints)
+        {
+            _labels.RemoveAt(0);
+        }
+        Trim(_cpuSeries, maxPoints);
+        Trim(_memSeries, maxPoints);
+        Trim(_netSentKbSeries, maxPoints);
+        Trim(_netRecvKbSeries, maxPoints);
+    }
+
+    private static void Trim(List<double> series, int maxPoints)
+    {
+        while (series.Count > maxPoints)
+        {
+            series.RemoveAt(0);
+        }
+    }
+
+    private static string FormatUptime(TimeSpan uptime)
+    {
+        if (uptime.TotalDays >= 1)
+        {
+            return $"{(int)uptime.TotalDays}d {uptime:hh\\:mm\\:ss}";
+        }
+
+        return uptime.ToString("hh\\:mm\\:ss");
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_cts is null)
+        {
+            return;
+        }
+
+        _cts.Cancel();
+        _cts.Dispose();
+        _cts = null;
+
+        await ValueTask.CompletedTask;
+    }
+}

@@ -1,0 +1,318 @@
+@page "/config"
+@rendermode InteractiveServer
+@implements IAsyncDisposable
+
+@using System.ComponentModel.DataAnnotations
+@using DashSystem.Dashboard.Models
+@inject DashSystem.Dashboard.Services.AgentConfigClient ConfigClient
+
+<PageTitle>Configurações</PageTitle>
+
+<h1>Configurações</h1>
+
+@if (_loadError is not null)
+{
+    <div class="alert alert-danger" role="alert">
+        @_loadError
+    </div>
+}
+
+@if (_saveMessage is not null)
+{
+    <div class="alert alert-info" role="alert">
+        @_saveMessage
+    </div>
+}
+
+@if (_vm is not null)
+{
+    <EditForm Model="_vm" OnValidSubmit="SaveAsync">
+        <DataAnnotationsValidator />
+
+        <div class="row g-3">
+            <div class="col-12 col-lg-4">
+                <label class="form-label">Modo</label>
+                <select class="form-select" @bind="_vm.Mode">
+                    <option value="@DataMode.Test">TESTE (backup)</option>
+                    <option value="@DataMode.Production">PRODUÇÃO (real)</option>
+                </select>
+            </div>
+
+            <div class="col-12">
+                <h4 class="mt-3">SQL (MAXPRO)</h4>
+            </div>
+
+            <div class="col-12 col-lg-6">
+                <label class="form-label">Server</label>
+                <input class="form-control" @bind="_vm.SqlServer" />
+                <ValidationMessage For="() => _vm.SqlServer" />
+            </div>
+
+            <div class="col-12 col-lg-6">
+                <label class="form-label">Database</label>
+                <input class="form-control" @bind="_vm.SqlDatabase" />
+                <ValidationMessage For="() => _vm.SqlDatabase" />
+            </div>
+
+            <div class="col-12 col-lg-4">
+                <label class="form-label">Autenticação</label>
+                <select class="form-select" @bind="_vm.AuthType">
+                    <option value="@SqlAuthType.Windows">Windows</option>
+                    <option value="@SqlAuthType.Sql">SQL</option>
+                </select>
+            </div>
+
+            @if (_vm.AuthType == SqlAuthType.Sql)
+            {
+                <div class="col-12 col-lg-4">
+                    <label class="form-label">Usuário</label>
+                    <input class="form-control" @bind="_vm.Username" />
+                </div>
+                <div class="col-12 col-lg-4">
+                    <label class="form-label">Senha</label>
+                    <input class="form-control" type="password" @bind="_vm.Password" />
+                </div>
+            }
+
+            <div class="col-12">
+                <h4 class="mt-3">Mapeamento de câmeras</h4>
+            </div>
+
+            <div class="col-12 col-lg-4">
+                <div class="form-check mt-4">
+                    <input class="form-check-input" type="checkbox" @bind="_vm.AutoDiscover" />
+                    <label class="form-check-label">Auto-discovery</label>
+                </div>
+            </div>
+
+            @if (!_vm.AutoDiscover)
+            {
+                <div class="col-12 col-lg-4">
+                    <label class="form-label">Schema</label>
+                    <input class="form-control" @bind="_vm.TableSchema" />
+                </div>
+
+                <div class="col-12 col-lg-4">
+                    <label class="form-label">Tabela</label>
+                    <input class="form-control" @bind="_vm.TableName" />
+                </div>
+
+                <div class="col-12 col-lg-4">
+                    <label class="form-label">Coluna Nome</label>
+                    <input class="form-control" @bind="_vm.NameColumn" />
+                </div>
+
+                <div class="col-12 col-lg-4">
+                    <label class="form-label">Coluna Status</label>
+                    <input class="form-control" @bind="_vm.StatusColumn" />
+                </div>
+
+                <div class="col-12 col-lg-4">
+                    <label class="form-label">Coluna Última comunicação</label>
+                    <input class="form-control" @bind="_vm.LastCommunicationColumn" />
+                </div>
+            }
+
+            <div class="col-12">
+                <h4 class="mt-3">Retenção (CCTV)</h4>
+            </div>
+
+            <div class="col-12">
+                <button class="btn btn-outline-secondary btn-sm" type="button" @onclick="AddRetentionSource">Adicionar origem</button>
+            </div>
+
+            <div class="col-12">
+                <div class="table-responsive">
+                    <table class="table table-sm table-striped align-middle">
+                        <thead>
+                            <tr>
+                                <th>Origem</th>
+                                <th>Pasta</th>
+                                <th>Esperado (h)</th>
+                                <th></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @for (var i = 0; i < _vm.RetentionSources.Count; i++)
+                            {
+                                var row = _vm.RetentionSources[i];
+                                <tr>
+                                    <td><input class="form-control form-control-sm" @bind="row.Name" /></td>
+                                    <td><input class="form-control form-control-sm" @bind="row.Path" /></td>
+                                    <td style="max-width:140px;"><input class="form-control form-control-sm" type="number" @bind="row.ExpectedRetentionHours" /></td>
+                                    <td style="max-width:90px;">
+                                        <button class="btn btn-outline-danger btn-sm" type="button" @onclick="() => RemoveRetentionSource(i)">Remover</button>
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="col-12">
+                <button class="btn btn-primary" type="submit" disabled="@_saving">Salvar</button>
+            </div>
+        </div>
+    </EditForm>
+}
+
+@code {
+    private CancellationTokenSource? _cts;
+    private ConfigViewModel? _vm;
+    private bool _saving;
+    private string? _loadError;
+    private string? _saveMessage;
+
+    protected override void OnInitialized()
+    {
+        _cts = new CancellationTokenSource();
+        _ = LoadAsync(_cts.Token);
+    }
+
+    private async Task LoadAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            _loadError = null;
+            var cfg = await ConfigClient.GetConfigAsync(cancellationToken);
+            _vm = ConfigViewModel.From(cfg);
+            await InvokeAsync(StateHasChanged);
+        }
+        catch (Exception ex)
+        {
+            _loadError = ex.Message;
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private async Task SaveAsync()
+    {
+        if (_vm is null || _cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _saving = true;
+            _saveMessage = null;
+            _loadError = null;
+
+            var saved = await ConfigClient.SaveConfigAsync(_vm.ToConfig(), _cts.Token);
+            _vm = ConfigViewModel.From(saved);
+            _saveMessage = "Configurações salvas.";
+        }
+        catch (Exception ex)
+        {
+            _loadError = ex.Message;
+        }
+        finally
+        {
+            _saving = false;
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private void AddRetentionSource()
+    {
+        _vm?.RetentionSources.Add(new RetentionSourceViewModel { ExpectedRetentionHours = 72 });
+    }
+
+    private void RemoveRetentionSource(int index)
+    {
+        if (_vm is null)
+        {
+            return;
+        }
+
+        if (index < 0 || index >= _vm.RetentionSources.Count)
+        {
+            return;
+        }
+
+        _vm.RetentionSources.RemoveAt(index);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_cts is null)
+        {
+            return;
+        }
+
+        _cts.Cancel();
+        _cts.Dispose();
+        _cts = null;
+
+        await ValueTask.CompletedTask;
+    }
+
+    private sealed class ConfigViewModel
+    {
+        [Required]
+        public DataMode Mode { get; set; }
+
+        [Required]
+        public string SqlServer { get; set; } = string.Empty;
+
+        [Required]
+        public string SqlDatabase { get; set; } = string.Empty;
+
+        public SqlAuthType AuthType { get; set; } = SqlAuthType.Windows;
+        public string? Username { get; set; }
+        public string? Password { get; set; }
+
+        public bool AutoDiscover { get; set; } = true;
+        public string? TableSchema { get; set; }
+        public string? TableName { get; set; }
+        public string? NameColumn { get; set; }
+        public string? StatusColumn { get; set; }
+        public string? LastCommunicationColumn { get; set; }
+        public List<RetentionSourceViewModel> RetentionSources { get; set; } = new();
+
+        public static ConfigViewModel From(AppConfig cfg)
+        {
+            return new ConfigViewModel
+            {
+                Mode = cfg.Mode,
+                SqlServer = cfg.Maxpro.Server,
+                SqlDatabase = cfg.Maxpro.Database,
+                AuthType = cfg.Maxpro.AuthType,
+                Username = cfg.Maxpro.Username,
+                Password = cfg.Maxpro.Password,
+                AutoDiscover = cfg.Cameras.AutoDiscover,
+                TableSchema = cfg.Cameras.TableSchema,
+                TableName = cfg.Cameras.TableName,
+                NameColumn = cfg.Cameras.NameColumn,
+                StatusColumn = cfg.Cameras.StatusColumn,
+                LastCommunicationColumn = cfg.Cameras.LastCommunicationColumn,
+                RetentionSources = cfg.RetentionSources
+                    .Select(s => new RetentionSourceViewModel { Name = s.Name, Path = s.Path, ExpectedRetentionHours = s.ExpectedRetentionHours })
+                    .ToList()
+            };
+        }
+
+        public AppConfig ToConfig()
+        {
+            return new AppConfig(
+                Mode,
+                new MaxproSqlConfig(SqlServer, SqlDatabase, AuthType, Username, Password),
+                new CameraSchemaMapping(AutoDiscover, TableSchema, TableName, NameColumn, StatusColumn, LastCommunicationColumn)
+            )
+            {
+                RetentionSources = RetentionSources
+                    .Where(s => !string.IsNullOrWhiteSpace(s.Name) && !string.IsNullOrWhiteSpace(s.Path))
+                    .Select(s => new RetentionSourceConfig(s.Name.Trim(), s.Path.Trim(), s.ExpectedRetentionHours <= 0 ? 72 : s.ExpectedRetentionHours))
+                    .ToArray()
+            };
+        }
+    }
+
+    private sealed class RetentionSourceViewModel
+    {
+        public string Name { get; set; } = string.Empty;
+        public string Path { get; set; } = string.Empty;
+        public int ExpectedRetentionHours { get; set; } = 72;
+    }
+}

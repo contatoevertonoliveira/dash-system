@@ -1,0 +1,155 @@
+@page "/cameras"
+@rendermode InteractiveServer
+@implements IAsyncDisposable
+
+@using DashSystem.Dashboard.Models
+@inject DashSystem.Dashboard.Services.AgentCamerasClient CamerasClient
+
+<PageTitle>Câmeras</PageTitle>
+
+<h1>Câmeras</h1>
+
+@if (_loadError is not null)
+{
+    <div class="alert alert-danger" role="alert">
+        @_loadError
+    </div>
+}
+
+@if (_data is not null && _data.IsStale)
+{
+    <div class="alert alert-warning" role="alert">
+        Falha ao atualizar via banco. Mantendo último estado.
+        @if (!string.IsNullOrWhiteSpace(_data.Error))
+        {
+            <text> Erro: @_data.Error</text>
+        }
+    </div>
+}
+
+@if (_data is not null)
+{
+    <div class="row g-3 mb-3">
+        <div class="col-12 col-lg-3">
+            <div class="card">
+                <div class="card-body">
+                    <div class="text-muted">Total</div>
+                    <div class="fs-5">@_data.Cameras.Count</div>
+                </div>
+            </div>
+        </div>
+        <div class="col-12 col-lg-3">
+            <div class="card">
+                <div class="card-body">
+                    <div class="text-muted">Online</div>
+                    <div class="fs-5">@Count(CameraStatus.Online)</div>
+                </div>
+            </div>
+        </div>
+        <div class="col-12 col-lg-3">
+            <div class="card">
+                <div class="card-body">
+                    <div class="text-muted">Offline</div>
+                    <div class="fs-5">@Count(CameraStatus.Offline)</div>
+                </div>
+            </div>
+        </div>
+        <div class="col-12 col-lg-3">
+            <div class="card">
+                <div class="card-body">
+                    <div class="text-muted">Oscilando</div>
+                    <div class="fs-5">@Count(CameraStatus.Unstable)</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="mb-2 text-muted">
+        Fonte: @_data.Source | Snapshot (UTC): @_data.SnapshotAtUtc.ToString("O")
+    </div>
+
+    <div class="table-responsive">
+        <table class="table table-sm table-striped align-middle">
+            <thead>
+                <tr>
+                    <th>Status</th>
+                    <th>Câmera</th>
+                    <th>Última comunicação (UTC)</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var cam in _data.Cameras)
+                {
+                    <tr>
+                        <td>
+                            <span style="display:inline-block;width:12px;height:12px;border-radius:50%;background-color:@StatusColor(cam.Status);"></span>
+                        </td>
+                        <td>@cam.Name</td>
+                        <td>@(cam.LastCommunicationUtc?.ToString("O") ?? "-")</td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+}
+
+@code {
+    private CancellationTokenSource? _cts;
+    private CamerasResponse? _data;
+    private string? _loadError;
+
+    protected override void OnInitialized()
+    {
+        _cts = new CancellationTokenSource();
+        _ = RunAutoRefreshAsync(_cts.Token);
+    }
+
+    private async Task RunAutoRefreshAsync(CancellationToken cancellationToken)
+    {
+        await FetchAsync(cancellationToken);
+
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(60));
+        while (await timer.WaitForNextTickAsync(cancellationToken))
+        {
+            await FetchAsync(cancellationToken);
+        }
+    }
+
+    private async Task FetchAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            _loadError = null;
+            _data = await CamerasClient.GetCamerasAsync(cancellationToken);
+            await InvokeAsync(StateHasChanged);
+        }
+        catch (Exception ex)
+        {
+            _loadError = ex.Message;
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private int Count(CameraStatus status) => _data?.Cameras.Count(c => c.Status == status) ?? 0;
+
+    private static string StatusColor(CameraStatus status) => status switch
+    {
+        CameraStatus.Online => "#198754",
+        CameraStatus.Offline => "#dc3545",
+        _ => "#ffc107"
+    };
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_cts is null)
+        {
+            return;
+        }
+
+        _cts.Cancel();
+        _cts.Dispose();
+        _cts = null;
+
+        await ValueTask.CompletedTask;
+    }
+}

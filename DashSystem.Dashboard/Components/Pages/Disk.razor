@@ -1,0 +1,174 @@
+@page "/disk"
+@rendermode InteractiveServer
+@implements IAsyncDisposable
+
+@using DashSystem.Dashboard.Models
+@inject DashSystem.Dashboard.Services.AgentDiskClient DiskClient
+@inject DashSystem.Dashboard.Services.AgentDisksClient DisksClient
+@inject IJSRuntime JS
+
+<PageTitle>Disco</PageTitle>
+
+<h1>Discos</h1>
+
+@if (_loadError is not null)
+{
+    <div class="alert alert-danger" role="alert">
+        @_loadError
+    </div>
+}
+
+@if (_disks is not null)
+{
+    <div class="table-responsive mb-4">
+        <table class="table table-sm table-striped align-middle">
+            <thead>
+                <tr>
+                    <th>Drive</th>
+                    <th>Livre (%)</th>
+                    <th>Usado (%)</th>
+                    <th>Consumo (GB/h)</th>
+                    <th>Tendência</th>
+                    <th>Alerta</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var d in _disks)
+                {
+                    <tr>
+                        <td>@d.DriveName</td>
+                        <td>@d.FreePercent.ToString("0.##")</td>
+                        <td>@d.UsedPercent.ToString("0.##")</td>
+                        <td>@d.ConsumptionRateGbPerHour.ToString("0.###")</td>
+                        <td>@TrendLabel(d.Trend)</td>
+                        <td>@AlertLabel(d.AlertLevel)</td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+}
+
+@if (_disk is not null)
+{
+    <h2 class="h4">Disco CFTV (@_disk.DriveName)</h2>
+
+    @if (_disk.AlertLevel != DiskAlertLevel.Ok)
+    {
+        <div class="alert @AlertCss(_disk.AlertLevel)" role="alert">
+            @AlertText(_disk.AlertLevel)
+        </div>
+    }
+
+    <div class="card">
+        <div class="card-body">
+            <h5 class="card-title">Histórico de espaço livre (%)</h5>
+            <canvas id="diskFreeChart"></canvas>
+        </div>
+    </div>
+}
+
+@code {
+    private CancellationTokenSource? _cts;
+    private IReadOnlyList<DiskPanoramaResponse>? _disks;
+    private DiskStatusResponse? _disk;
+    private string? _loadError;
+    private bool _chartReady;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender)
+        {
+            return;
+        }
+
+        await JS.InvokeVoidAsync(
+            "dashCharts.createLineChart",
+            "diskFreeChart",
+            new[] { new { label = "Livre (%)", borderColor = "#0d6efd", backgroundColor = "transparent" } },
+            100
+        );
+
+        _chartReady = true;
+
+        _cts = new CancellationTokenSource();
+        _ = RunAutoRefreshAsync(_cts.Token);
+    }
+
+    private async Task RunAutoRefreshAsync(CancellationToken cancellationToken)
+    {
+        await FetchAndUpdateAsync(cancellationToken);
+
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(60));
+        while (await timer.WaitForNextTickAsync(cancellationToken))
+        {
+            await FetchAndUpdateAsync(cancellationToken);
+        }
+    }
+
+    private async Task FetchAndUpdateAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            _loadError = null;
+            _disks = await DisksClient.GetDisksAsync(cancellationToken);
+            _disk = await DiskClient.GetDiskAsync(cancellationToken);
+
+            if (_chartReady && _disk is not null)
+            {
+                var labels = _disk.History.Select(h => h.CollectedAtUtc.ToLocalTime().ToString("dd/MM HH:mm")).ToArray();
+                var values = _disk.History.Select(h => h.FreePercent).ToList();
+                await JS.InvokeVoidAsync("dashCharts.setData", "diskFreeChart", labels, new[] { values });
+            }
+
+            await InvokeAsync(StateHasChanged);
+        }
+        catch (Exception ex)
+        {
+            _loadError = ex.Message;
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private static string AlertLabel(DiskAlertLevel level) => level switch
+    {
+        DiskAlertLevel.Critical => "CRÍTICO",
+        DiskAlertLevel.Warning => "WARNING",
+        _ => "OK"
+    };
+
+    private static string AlertCss(DiskAlertLevel level) => level switch
+    {
+        DiskAlertLevel.Critical => "alert-danger",
+        DiskAlertLevel.Warning => "alert-warning",
+        _ => "alert-secondary"
+    };
+
+    private static string AlertText(DiskAlertLevel level) => level switch
+    {
+        DiskAlertLevel.Critical => "ALERTA CRÍTICO: espaço livre <= 6%",
+        DiskAlertLevel.Warning => "ALERTA WARNING: espaço livre <= 10%",
+        _ => "Sem alerta"
+    };
+
+    private static string TrendLabel(DiskTrend trend) => trend switch
+    {
+        DiskTrend.Recovering => "RECUPERANDO",
+        DiskTrend.Degrading => "PIORANDO",
+        _ => "ESTÁVEL"
+    };
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_cts is null)
+        {
+            return;
+        }
+
+        _cts.Cancel();
+        _cts.Dispose();
+        _cts = null;
+
+        await ValueTask.CompletedTask;
+    }
+}
